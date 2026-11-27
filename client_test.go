@@ -2,7 +2,9 @@ package alioss
 
 import (
 	"bytes"
+	"context"
 	"errors"
+	"io"
 	"testing"
 	"time"
 
@@ -178,3 +180,97 @@ func TestDerefStr(t *testing.T) {
 		t.Fatalf("derefStr(&s) 应为 abc, got %q", got)
 	}
 }
+
+func TestUninitializedBucketOperationsReturnErrors(t *testing.T) {
+	var bucket *Bucket
+	if err := bucket.Check(nil); err == nil {
+		t.Fatal("nil bucket Check 应返回错误")
+	}
+	if err := bucket.Put(nil, "key", nil, ""); err == nil {
+		t.Fatal("nil bucket Put 应返回错误")
+	}
+	if _, err := bucket.UploadMultipart(nil, "key", "", nil, 0); err == nil {
+		t.Fatal("nil bucket UploadMultipart 应返回错误")
+	}
+}
+
+func TestInitializedBucketRejectsNilIO(t *testing.T) {
+	bucket := &Bucket{name: "test", cfg: &Config{}}
+	if err := bucket.Upload(nil, "key", nil, ""); err == nil {
+		t.Fatal("nil upload body 应返回错误")
+	}
+	if _, err := bucket.UploadMultipart(nil, "key", "", nil, 0); err == nil {
+		t.Fatal("nil multipart body 应返回错误")
+	}
+	if err := bucket.Download(nil, "key", nil); err == nil {
+		t.Fatal("nil download writer 应返回错误")
+	}
+}
+
+func TestInitInvalidConfigClearsPreviousState(t *testing.T) {
+	o := &ossClient{buckets: map[string]*Bucket{"old": {name: "old"}}, order: []string{"old"}}
+	o.Init([]byte("not: [valid"))
+	if o.client != nil || o.cfg != nil || len(o.buckets) != 0 || len(o.order) != 0 {
+		t.Fatalf("初始化失败后仍保留旧状态: client=%v cfg=%v buckets=%v order=%v", o.client, o.cfg, o.buckets, o.order)
+	}
+}
+
+func TestWriteAtBufRejectsInvalidOffsets(t *testing.T) {
+	buf := &writeAtBuf{}
+	for _, off := range []int64{-1, int64(^uint(0) >> 1)} {
+		if _, err := buf.WriteAt([]byte("x"), off); err == nil {
+			t.Fatalf("WriteAt(%d) 应拒绝非法偏移", off)
+		}
+	}
+}
+
+func TestIsNilInterface(t *testing.T) {
+	var reader *bytes.Reader
+	var writer *writeAtBuf
+	if !isNilInterface(reader) || !isNilInterface(writer) || isNilInterface(bytes.NewReader(nil)) {
+		t.Fatal("typed nil 检查结果错误")
+	}
+}
+
+type shortWriterAt struct{}
+
+func (shortWriterAt) WriteAt(p []byte, _ int64) (int, error) { return len(p) - 1, nil }
+
+type invalidCountWriterAt struct{}
+
+func (invalidCountWriterAt) WriteAt(p []byte, _ int64) (int, error) { return len(p) + 1, nil }
+
+func TestWriteAtWriterValidatesWriterResults(t *testing.T) {
+	short := &writeAtWriter{w: shortWriterAt{}}
+	if n, err := short.Write([]byte("abc")); n != 2 || !errors.Is(err, io.ErrShortWrite) {
+		t.Fatalf("short write 应返回 io.ErrShortWrite，n=%d err=%v", n, err)
+	}
+	invalid := &writeAtWriter{w: invalidCountWriterAt{}}
+	if _, err := invalid.Write([]byte("abc")); err == nil {
+		t.Fatal("非法写入计数应返回错误")
+	}
+	var nilWriter *writeAtBuf
+	if _, err := (&writeAtWriter{w: nilWriter}).Write([]byte("x")); err == nil {
+		t.Fatal("typed nil writer 应返回错误")
+	}
+}
+
+func TestValidateContextRejectsNil(t *testing.T) {
+	if validateContext(nil) == nil {
+		t.Fatal("nil context 应返回错误")
+	}
+	var ctx *testContext
+	if validateContext(ctx) == nil {
+		t.Fatal("typed nil context 应返回错误")
+	}
+	if err := validateContext(context.Background()); err != nil {
+		t.Fatalf("有效 context 不应报错: %v", err)
+	}
+}
+
+type testContext struct{}
+
+func (*testContext) Deadline() (time.Time, bool) { return time.Time{}, false }
+func (*testContext) Done() <-chan struct{}       { return nil }
+func (*testContext) Err() error                  { return nil }
+func (*testContext) Value(any) any               { return nil }

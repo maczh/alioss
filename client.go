@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"time"
@@ -64,6 +65,14 @@ func GetOSS() *ossClient {
 // Init 实现 mgin.MginPlugin 接口，解析配置并建立客户端。
 // configData 为 go.oss 节点对应的 yaml 字节。
 func (o *ossClient) Init(configData []byte) {
+	o.clientMu.Lock()
+	defer o.clientMu.Unlock()
+	// Drop the previous generation before validating new configuration. A failed
+	// reload must not leave callers using stale credentials or buckets.
+	o.cfg = nil
+	o.client = nil
+	o.buckets = make(map[string]*Bucket)
+	o.order = nil
 	if len(configData) == 0 {
 		logger.Error("[oss] 配置为空，未初始化")
 		return
@@ -82,8 +91,24 @@ func (o *ossClient) Init(configData []byte) {
 		logger.Error("[oss] endpoint 未配置，OSS 插件未初始化")
 		return
 	}
-	o.cfg = cfg
-
+	bucketNames := make([]string, 0, len(cfg.Buckets))
+	if len(cfg.Buckets) == 0 {
+		if cfg.SingleBucket == "" {
+			logger.Error("[oss] 未配置 buckets 也未配置 singleBucket，OSS 插件未初始化")
+			return
+		}
+		bucketNames = append(bucketNames, cfg.SingleBucket)
+	} else {
+		for _, b := range cfg.Buckets {
+			if b.Name != "" {
+				bucketNames = append(bucketNames, b.Name)
+			}
+		}
+	}
+	if len(bucketNames) == 0 {
+		logger.Error("[oss] buckets 中没有有效桶名，OSS 插件未初始化")
+		return
+	}
 	// 凭证（支持 STS 临时凭证）
 	provider := credentials.NewStaticCredentialsProvider(cfg.AccessKeyId, cfg.AccessKeySecret)
 	if cfg.SecurityToken != "" {
@@ -104,22 +129,9 @@ func (o *ossClient) Init(configData []byte) {
 		ossCfg.UseCName = alioss.Ptr(true)
 	}
 	o.client = alioss.NewClient(&ossCfg)
+	o.cfg = cfg
 
 	// 构建桶客户端
-	bucketNames := make([]string, 0)
-	if len(cfg.Buckets) == 0 {
-		if cfg.SingleBucket == "" {
-			logger.Error("[oss] 未配置 buckets 也未配置 singleBucket，OSS 插件未初始化")
-			return
-		}
-		bucketNames = append(bucketNames, cfg.SingleBucket)
-	} else {
-		for _, b := range cfg.Buckets {
-			if b.Name != "" {
-				bucketNames = append(bucketNames, b.Name)
-			}
-		}
-	}
 	for _, name := range bucketNames {
 		b := o.newBucket(name)
 		o.buckets[name] = b
@@ -213,13 +225,24 @@ type Bucket struct {
 }
 
 // Name 返回桶名
-func (b *Bucket) Name() string { return b.name }
+func (b *Bucket) Name() string {
+	if b == nil {
+		return ""
+	}
+	return b.name
+}
 
 // IsPublicRead 是否公共读桶
-func (b *Bucket) IsPublicRead() bool { return b.publicRead }
+func (b *Bucket) IsPublicRead() bool { return b != nil && b.publicRead }
 
 // Check 探活：查询桶信息
 func (b *Bucket) Check(ctx context.Context) error {
+	if err := b.validate(); err != nil {
+		return err
+	}
+	if err := validateContext(ctx); err != nil {
+		return err
+	}
 	_, err := b.client.GetBucketInfo(ctx, &alioss.GetBucketInfoRequest{
 		Bucket: alioss.Ptr(b.name),
 	})
@@ -228,6 +251,9 @@ func (b *Bucket) Check(ctx context.Context) error {
 
 // PutObject / Put 别名：上传字节
 func (b *Bucket) Put(ctx context.Context, key string, data []byte, contentType string) error {
+	if err := b.validate(); err != nil {
+		return err
+	}
 	return b.Upload(ctx, key, bytes.NewReader(data), contentType)
 }
 
@@ -235,6 +261,15 @@ func (b *Bucket) Put(ctx context.Context, key string, data []byte, contentType s
 // contentType 为空时使用桶的默认类型，再为空时按扩展名推断，仍为空则 application/octet-stream。
 // 内部按文件大小自动选择简单上传（PutObject）或分片上传（Uploader）。
 func (b *Bucket) Upload(ctx context.Context, key string, body io.Reader, contentType string) error {
+	if err := b.validate(); err != nil {
+		return err
+	}
+	if isNilInterface(body) {
+		return errors.New("oss upload body is nil")
+	}
+	if err := validateContext(ctx); err != nil {
+		return err
+	}
 	if contentType == "" {
 		contentType = b.resolveContentType(key)
 	}
@@ -264,12 +299,24 @@ func (b *Bucket) UploadBytes(ctx context.Context, key string, data []byte, conte
 
 // Download 将指定 key 的内容写入 w（io.WriterAt）。SDK 内部自带签名，私有桶同样可直接读取。
 func (b *Bucket) Download(ctx context.Context, key string, w io.WriterAt) error {
+	if err := b.validate(); err != nil {
+		return err
+	}
+	if isNilInterface(w) {
+		return errors.New("oss download writer is nil")
+	}
+	if err := validateContext(ctx); err != nil {
+		return err
+	}
 	res, err := b.client.GetObject(ctx, &alioss.GetObjectRequest{
 		Bucket: alioss.Ptr(b.name),
 		Key:    alioss.Ptr(key),
 	})
 	if err != nil {
 		return wrapErr(err)
+	}
+	if res == nil || isNilInterface(res.Body) {
+		return errors.New("oss get object returned an empty response")
 	}
 	defer res.Body.Close()
 	aw := &writeAtWriter{w: w}
@@ -290,6 +337,12 @@ func (b *Bucket) DownloadBytes(ctx context.Context, key string) ([]byte, error) 
 
 // Delete 删除指定 key。OSS 删除不存在的对象同样返回成功，故不存在不报错。
 func (b *Bucket) Delete(ctx context.Context, key string) error {
+	if err := b.validate(); err != nil {
+		return err
+	}
+	if err := validateContext(ctx); err != nil {
+		return err
+	}
 	_, err := b.client.DeleteObject(ctx, &alioss.DeleteObjectRequest{
 		Bucket: alioss.Ptr(b.name),
 		Key:    alioss.Ptr(key),
@@ -306,6 +359,12 @@ func (b *Bucket) Delete(ctx context.Context, key string) error {
 
 // Exists 判断 key 是否存在
 func (b *Bucket) Exists(ctx context.Context, key string) (bool, error) {
+	if err := b.validate(); err != nil {
+		return false, err
+	}
+	if err := validateContext(ctx); err != nil {
+		return false, err
+	}
 	exist, err := b.client.IsObjectExist(ctx, b.name, key)
 	if err != nil {
 		return false, wrapErr(err)
@@ -316,6 +375,12 @@ func (b *Bucket) Exists(ctx context.Context, key string) (bool, error) {
 // List 列举桶内对象，prefix 为前缀过滤，max 为最大返回数量（<=0 取 1000）。
 // 返回的 ObjectInfo 含 Key/Size/LastModified/ETag；OSS 列举接口不返回 ContentType，故该字段为空。
 func (b *Bucket) List(ctx context.Context, prefix string, max int32) ([]ObjectInfo, error) {
+	if err := b.validate(); err != nil {
+		return nil, err
+	}
+	if err := validateContext(ctx); err != nil {
+		return nil, err
+	}
 	if max <= 0 {
 		max = 1000
 	}
@@ -326,6 +391,9 @@ func (b *Bucket) List(ctx context.Context, prefix string, max int32) ([]ObjectIn
 	})
 	if err != nil {
 		return nil, wrapErr(err)
+	}
+	if res == nil {
+		return nil, errors.New("oss list objects returned an empty response")
 	}
 	list := make([]ObjectInfo, 0, len(res.Contents))
 	for _, o := range res.Contents {
@@ -345,6 +413,12 @@ func (b *Bucket) List(ctx context.Context, prefix string, max int32) ([]ObjectIn
 // Presign 生成下载预签名 URL，有效期使用配置的 presignExpiry。
 // 公共读桶直接拼接永久可访问的公开 URL；私有桶返回带签名的 URL。
 func (b *Bucket) Presign(ctx context.Context, key string) (string, error) {
+	if err := b.validate(); err != nil {
+		return "", err
+	}
+	if err := validateContext(ctx); err != nil {
+		return "", err
+	}
 	if b.publicRead {
 		return b.publicURL(key), nil
 	}
@@ -355,11 +429,20 @@ func (b *Bucket) Presign(ctx context.Context, key string) (string, error) {
 	if err != nil {
 		return "", wrapErr(err)
 	}
+	if res == nil {
+		return "", errors.New("oss presign returned an empty response")
+	}
 	return res.URL, nil
 }
 
 // PresignUpload 生成上传预签名 URL（客户端直传），有效期使用配置的 presignExpiry。
 func (b *Bucket) PresignUpload(ctx context.Context, key string) (string, error) {
+	if err := b.validate(); err != nil {
+		return "", err
+	}
+	if err := validateContext(ctx); err != nil {
+		return "", err
+	}
 	res, err := b.client.Presign(ctx, &alioss.PutObjectRequest{
 		Bucket: alioss.Ptr(b.name),
 		Key:    alioss.Ptr(key),
@@ -367,12 +450,24 @@ func (b *Bucket) PresignUpload(ctx context.Context, key string) (string, error) 
 	if err != nil {
 		return "", wrapErr(err)
 	}
+	if res == nil {
+		return "", errors.New("oss upload presign returned an empty response")
+	}
 	return res.URL, nil
 }
 
 // UploadMultipart 分片上传（适合超大文件）。返回最终 ETag。
 // partSize <= 0 时使用配置或 SDK 默认分片大小。
 func (b *Bucket) UploadMultipart(ctx context.Context, key, contentType string, body io.Reader, partSize int64) (string, error) {
+	if err := b.validate(); err != nil {
+		return "", err
+	}
+	if isNilInterface(body) {
+		return "", errors.New("oss upload body is nil")
+	}
+	if err := validateContext(ctx); err != nil {
+		return "", err
+	}
 	if contentType == "" {
 		contentType = b.resolveContentType(key)
 	}
@@ -392,6 +487,9 @@ func (b *Bucket) UploadMultipart(ctx context.Context, key, contentType string, b
 	res, err := b.uploader.UploadFrom(ctx, req, reader, opts...)
 	if err != nil {
 		return "", wrapErr(err)
+	}
+	if res == nil {
+		return "", errors.New("oss multipart upload returned an empty response")
 	}
 	return derefStr(res.ETag), nil
 }
@@ -502,8 +600,20 @@ type writeAtWriter struct {
 }
 
 func (a *writeAtWriter) Write(p []byte) (int, error) {
+	if isNilInterface(a.w) {
+		return 0, errors.New("oss download writer is nil")
+	}
+	if a.off < 0 || int64(len(p)) > int64(^uint64(0)>>1)-a.off {
+		return 0, errors.New("oss download offset out of range")
+	}
 	n, err := a.w.WriteAt(p, a.off)
+	if n < 0 || n > len(p) {
+		return 0, errors.New("oss download writer returned an invalid write count")
+	}
 	a.off += int64(n)
+	if n != len(p) && err == nil {
+		err = io.ErrShortWrite
+	}
 	return n, err
 }
 
@@ -513,10 +623,17 @@ type writeAtBuf struct {
 }
 
 func (b *writeAtBuf) WriteAt(p []byte, off int64) (int, error) {
+	if off < 0 || off > int64(^uint(0)>>1)-int64(len(p)) {
+		return 0, errors.New("write offset out of range")
+	}
 	end := off + int64(len(p))
 	if end > int64(len(b.buf)) {
 		if int64(cap(b.buf)) < end {
-			nb := make([]byte, len(b.buf), end*2)
+			capacity := end
+			if end <= int64(^uint(0)>>1)/2 {
+				capacity = end * 2
+			}
+			nb := make([]byte, len(b.buf), int(capacity))
 			copy(nb, b.buf)
 			b.buf = nb
 		}
@@ -524,6 +641,19 @@ func (b *writeAtBuf) WriteAt(p []byte, off int64) (int, error) {
 	}
 	copy(b.buf[off:], p)
 	return len(p), nil
+}
+
+func isNilInterface(value any) bool {
+	if value == nil {
+		return true
+	}
+	v := reflect.ValueOf(value)
+	switch v.Kind() {
+	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
+		return v.IsNil()
+	default:
+		return false
+	}
 }
 
 func (b *writeAtBuf) Bytes() []byte { return b.buf }
@@ -553,4 +683,18 @@ func wrapErr(err error) error {
 		return nil
 	}
 	return err
+}
+
+func (b *Bucket) validate() error {
+	if b == nil || b.client == nil || b.cfg == nil || b.name == "" {
+		return errors.New("oss bucket is not initialized")
+	}
+	return nil
+}
+
+func validateContext(ctx context.Context) error {
+	if isNilInterface(ctx) {
+		return errors.New("oss context is nil")
+	}
+	return nil
 }
